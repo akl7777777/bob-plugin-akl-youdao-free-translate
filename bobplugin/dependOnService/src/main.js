@@ -2,6 +2,226 @@ var config = require('./config.js');
 var utils = require('./utils.js');
 var CryptoJS = require("crypto-js");
 
+// ==================== 有道网页版翻译接口(动态密钥 + AES 解密) ====================
+// 有道已废弃固定的 sign key, 现在需要先请求 /webtranslate/key 换取 secretKey/aesKey/aesIv
+const YD_CLIENT = 'fanyideskweb';
+const YD_PRODUCT = 'webfanyi';
+const YD_POINT_PARAM = 'client,mysticTime,product';
+const YD_KEYID = 'webfanyi-key-getter-2025';
+// 换取 secretKey 用的签名密钥, 取自有道网页端 JS
+const YD_KEY_GETTER_SECRET = 'yU5nT5dK3eZ1pI4j';
+const YD_USER_AGENT = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
+// 有道会校验 Cookie, 缺少时接口返回 code 50(网络验证失败)
+const YD_COOKIE = 'OUTFOX_SEARCH_USER_ID=-198948307@211.83.126.235; OUTFOX_SEARCH_USER_ID_NCOO=976405377.6815147';
+
+function md5Hex(value) {
+    return CryptoJS.MD5(value.toString()).toString(CryptoJS.enc.Hex);
+}
+
+// key 为动态获取到的 secretKey
+function signParams(key) {
+    const mysticTime = (new Date()).getTime();
+    return {
+        sign: md5Hex('client=' + YD_CLIENT + '&mysticTime=' + mysticTime + '&product=' + YD_PRODUCT + '&key=' + key),
+        client: YD_CLIENT,
+        product: YD_PRODUCT,
+        appVersion: '12.0.0',
+        vendor: 'web',
+        pointParam: YD_POINT_PARAM,
+        mysticTime: mysticTime,
+        keyfrom: 'fanyi.web',
+        mid: 1,
+        screen: 1,
+        model: 1,
+        network: 'wifi',
+        abtest: 0,
+        yduuid: 'abcdefg'
+    };
+}
+
+function formEncode(params) {
+    return Object.keys(params).map(function (key) {
+        return encodeURIComponent(key) + '=' + encodeURIComponent(params[key]);
+    }).join('&');
+}
+
+// Bob 会按 Content-Type 尝试把响应当作 JSON 解析, 加密后的密文会解析失败,
+// 此时 response.data 可能为空, 所以优先取 rawData(原始二进制)再转字符串
+function getResponseText(resp) {
+    if (resp.rawData && typeof resp.rawData.toUTF8 === 'function') {
+        const text = resp.rawData.toUTF8();
+        if (text) {
+            return text;
+        }
+    }
+    if (typeof resp.data === 'string') {
+        return resp.data;
+    }
+    if (resp.data && typeof resp.data.toUTF8 === 'function') {
+        const text = resp.data.toUTF8();
+        if (text) {
+            return text;
+        }
+    }
+    return '';
+}
+
+// 接口返回的是 URL-safe base64, CryptoJS 只支持标准 base64, 需要先做替换
+function decodeTranslateData(raw, aesKey, aesIv) {
+    if (!raw) {
+        return null;
+    }
+    const base64 = String(raw).replace(/-/g, '+').replace(/_/g, '/');
+    const key = CryptoJS.enc.Hex.parse(md5Hex(aesKey));
+    const iv = CryptoJS.enc.Hex.parse(md5Hex(aesIv));
+    const cfg = {
+        iv: iv,
+        mode: CryptoJS.mode.CBC,
+        padding: CryptoJS.pad.Pkcs7
+    };
+    // 两种调用方式都试一次, 兼容不同版本 crypto-js 对入参的处理
+    const inputs = [
+        CryptoJS.lib.CipherParams.create({ciphertext: CryptoJS.enc.Base64.parse(base64)}),
+        base64
+    ];
+    for (let i = 0; i < inputs.length; i += 1) {
+        try {
+            const decrypted = CryptoJS.AES.decrypt(inputs[i], key, cfg);
+            if (decrypted && decrypted.sigBytes > 0) {
+                const text = decrypted.toString(CryptoJS.enc.Utf8);
+                if (text) {
+                    return text;
+                }
+            }
+        } catch (e) {
+            $log.error('解密失败 ==> ' + e);
+        }
+    }
+    return null;
+}
+
+const translateErrorMessages = {
+    2: '翻译失败，请重试',
+    10: '翻译内容过长',
+    20: '翻译内容过长',
+    30: '翻译引擎繁忙，请稍后重试',
+    40: '暂不支持该语种',
+    50: '网络验证失败，请稍后重试'
+};
+
+// 调用有道网页版翻译, 返回 { toParagraphs }
+async function youdaoWebTranslate(text, from, to) {
+    const keyResp = await $http.request({
+        method: 'GET',
+        url: 'https://dict.youdao.com/webtranslate/key?' + formEncode(Object.assign({keyid: YD_KEYID}, signParams(YD_KEY_GETTER_SECRET))),
+        header: {
+            'User-Agent': YD_USER_AGENT,
+            'Cookie': YD_COOKIE,
+            'Referer': 'https://fanyi.youdao.com/'
+        }
+    });
+    if (keyResp.error) {
+        const err = new Error();
+        Object.assign(err, {
+            _type: 'network',
+            _message: '获取翻译密钥失败 - ' + (keyResp.error.localizedDescription || JSON.stringify(keyResp.error)),
+        });
+        throw err;
+    }
+    if (!keyResp.data || keyResp.data.code !== 0 || !keyResp.data.data) {
+        const err = new Error();
+        Object.assign(err, {
+            _type: 'api',
+            _message: '获取翻译密钥失败 - ' + JSON.stringify(keyResp.data),
+        });
+        throw err;
+    }
+    const keyInfo = keyResp.data.data;
+    const body = Object.assign({
+        i: text,
+        from: from,
+        to: to,
+        useTerm: 'false',
+        dictResult: 'true',
+        keyid: 'webfanyi',
+        noCheckPrivate: 'false'
+    }, signParams(keyInfo.secretKey));
+
+    const resp = await $http.request({
+        method: 'POST',
+        url: 'https://dict.youdao.com/webtranslate',
+        header: {
+            // Bob 只识别标准的 Content-Type, 会据此把 body 对象编码成 a=b&c=d
+            'Content-Type': 'application/x-www-form-urlencoded',
+            'User-Agent': YD_USER_AGENT,
+            'Cookie': YD_COOKIE,
+            'Referer': 'https://fanyi.youdao.com/'
+        },
+        body: body
+    });
+    if (resp.error) {
+        const err = new Error();
+        Object.assign(err, {
+            _type: 'network',
+            _message: '接口请求错误 - ' + (resp.error.localizedDescription || JSON.stringify(resp.error)),
+        });
+        throw err;
+    }
+    const rawText = getResponseText(resp);
+    $log.info('有道翻译响应内容长度 ==> ' + rawText.length);
+    const decoded = decodeTranslateData(rawText, keyInfo.aesKey, keyInfo.aesIv);
+    if (!decoded) {
+        // 接口异常时可能直接返回明文 JSON, 这里解析出来给出更明确的错误
+        let plain = null;
+        try {
+            plain = JSON.parse(rawText);
+        } catch (e) {
+            plain = null;
+        }
+        const err = new Error();
+        Object.assign(err, {
+            _type: 'api',
+            _message: plain && plain.code !== undefined
+                ? (translateErrorMessages[plain.code] || plain.msg || ('翻译失败 - ' + rawText.slice(0, 100)))
+                : ('翻译结果解密失败(内容长度=' + rawText.length + ', 开头=' + rawText.slice(0, 40) + ')'),
+        });
+        throw err;
+    }
+    let json;
+    try {
+        json = JSON.parse(decoded);
+    } catch (e) {
+        const err = new Error();
+        Object.assign(err, {
+            _type: 'api',
+            _message: '翻译结果解析失败 - ' + decoded.slice(0, 100),
+        });
+        throw err;
+    }
+    if (json.code !== 0) {
+        const err = new Error();
+        Object.assign(err, {
+            _type: 'api',
+            _message: translateErrorMessages[json.code] || json.msg || ('翻译失败 - ' + JSON.stringify(json)),
+        });
+        throw err;
+    }
+    const toParagraphs = (json.translateResult || []).map(function (paragraph) {
+        return paragraph.map(function (item) {
+            return item.tgt;
+        }).join('').replace(/[\r\n]+$/, '');
+    });
+    if (!toParagraphs.length) {
+        const err = new Error();
+        Object.assign(err, {
+            _type: 'api',
+            _message: '接口未返回翻译结果',
+        });
+        throw err;
+    }
+    return {toParagraphs: toParagraphs};
+}
+
 function supportLanguages() {
     return config.supportedLanguages.map(([standardLang]) => standardLang);
 }
@@ -157,141 +377,23 @@ function translate(query, completion) {
                 const type = $option.type;
                 let url = serverUrl || 'http://127.0.0.1:9527/youdaoTranslate';
                 if (type === 'local') {
-                    const localHeader = {
-                        "content-type": "application/x-www-form-urlencoded; charset=UTF-8",
-                        "user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/110.0.0.0 Safari/537.36"
-                    }
-                    url = 'https://aidemo.youdao.com/trans'
-                    // 对超长的文本进行分段翻译,判断文本是否超过1000字符,如果超过,则按照句号进行拆分,取一千以内的最后一个句号的位置,进行分段翻译
-                    // 判断超过10000字符直接返回,避免循环调用接口过多导致封禁
-                    const originText = query.text
-                    if (originText.length > 10000) {
-                        completion({
-                            error: {
-                                type: 'api',
-                                message: '接口限制单次调用1000字符以内,为了避免循环次数过多封禁ip,总字符数不能超过10000个字符!',
-                            },
-                        });
-                    }
-                    // 不能超过1000个字符,所以需要循环拆分每隔1000调用一次
-                    let paramText = query.text
-                    // 定义返回结果拼接变量
-                    let concatRs = []
-                    // 定义指向切分位置
-                    let index = 0
-                    while (true) {
-                        if (originText.substring(index).length > 1000) {
-                            let tmpText = originText.substring(index, index + 1000)
-                            let idx = tmpText.lastIndexOf("。")
-                            if (tmpText.lastIndexOf("．") > idx) {
-                                idx = tmpText.lastIndexOf("．")
-                            }
-                            if (tmpText.lastIndexOf("\n") > idx) {
-                                idx = tmpText.lastIndexOf("\n")
-                            }
-                            if (tmpText.lastIndexOf(".") > idx) {
-                                idx = tmpText.lastIndexOf(".")
-                            }
-                            if (idx < 0) {
-                                completion({
-                                    error: {
-                                        type: 'api',
-                                        message: '单句翻译不能超过1000个字符!',
-                                    },
-                                });
-                                break
-                            }
-                            index = index + idx + 1
-                            paramText = tmpText.substring(0, idx + 1)
-                            const response = await $http.request({
-                                method: 'POST',
-                                url: url,
-                                header: localHeader,
-                                body: Object.assign({}, {"q": paramText, "from": source_lang, "to": target_lang})
-                            });
-                            if (response.error) {
-                                const {statusCode} = response.response;
-                                let reason;
-                                if (statusCode >= 400 && statusCode < 500) {
-                                    reason = 'param';
-                                } else {
-                                    reason = 'api';
-                                }
-                                completion({
-                                    error: {
-                                        type: reason,
-                                        message: `接口响应错误 - ${response.data.msg}`,
-                                        addtion: JSON.stringify(response),
-                                    },
-                                });
-                                break
-                            } else {
-                                const translations = response.data.translation;
-                                if (!translations || !translations.length) {
-                                    continue
-                                }
-                                translations.forEach(function (e) {
-                                    // 如果目标是中文,则需要将英文标点替换为中文标点
-                                    if (target_lang === 'zh-CHS') {
-                                        e = utils.replacePunctuation(e)
-                                    }
-                                    concatRs.push(e)
-                                })
-                                // concatRs.push('\n')
-                            }
-                        } else {
-                            const response = await $http.request({
-                                method: 'POST',
-                                url: url,
-                                header: localHeader,
-                                body: Object.assign({}, {
-                                    "q": originText.substring(index),
-                                    "from": source_lang,
-                                    "to": target_lang
-                                })
-                            });
-                            if (response.error) {
-                                const {statusCode} = response.response;
-                                let reason;
-                                if (statusCode >= 400 && statusCode < 500) {
-                                    reason = 'param';
-                                } else {
-                                    reason = 'api';
-                                }
-                                completion({
-                                    error: {
-                                        type: reason,
-                                        message: `接口响应错误 - ${response.data.msg}`,
-                                        addtion: JSON.stringify(response),
-                                    },
-                                });
-                            } else {
-                                const translations = response.data.translation;
-                                if (!translations || !translations.length) {
-                                    completion({
-                                        error: {
-                                            type: 'api',
-                                            message: '接口未返回翻译结果',
-                                        },
-                                    });
-                                    return;
-                                }
-                                translations.forEach(function (e) {
-                                    // 如果目标是中文,则需要将英文标点替换为中文标点
-                                    if (target_lang === 'zh-CHS') {
-                                        e = utils.replacePunctuation(e)
-                                    }
-                                    concatRs.push(e)
-                                })
-                            }
-                            break
+                    // 本地版直接调用有道网页版接口: 先获取动态密钥, 再翻译并解密
+                    const from = sourceLanguage && sourceLanguage !== 'Auto' ? sourceLanguage : 'auto'
+                    const to = targetLanguage === 'Auto' ? 'auto' : targetLanguage
+                    const result = await youdaoWebTranslate(query.text, from, to)
+                    const toParagraphs = []
+                    result.toParagraphs.forEach(function (e) {
+                        // 如果目标是中文,则需要将英文标点替换为中文标点
+                        if (target_lang === 'zh-CHS') {
+                            e = utils.replacePunctuation(e)
                         }
-                    }
+                        toParagraphs.push(e)
+                    })
                     completion({
                         result: {
                             from: query.detectFrom,
                             to: query.detectTo,
-                            toParagraphs: concatRs,
+                            toParagraphs: toParagraphs,
                         },
                     });
                 } else {
